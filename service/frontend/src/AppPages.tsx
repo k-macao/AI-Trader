@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
-import { useLocation, useNavigate } from 'react-router-dom'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 
 import {
@@ -764,7 +764,14 @@ export function FinancialEventsPage() {
                         <div className="intel-stock-detail">
                           <div className="intel-stock-item-header">
                             <div>
-                              <div className="intel-etf-symbol">{item.symbol}</div>
+                              <Link
+                                to={`/stocks?symbol=${item.symbol}`}
+                                className="intel-symbol-link"
+                                title={language === 'zh' ? `在股票查询页打开 ${item.symbol}` : `Open ${item.symbol} in Stock Lookup`}
+                              >
+                                <div className="intel-etf-symbol">{item.symbol}</div>
+                                <span className="intel-symbol-link-hint">🔍</span>
+                              </Link>
                               <div className="intel-news-item-meta">
                                 <span>{language === 'zh' ? '上次更新' : 'Last update'}: {formatIntelTimestamp(item.created_at, language)}</span>
                               </div>

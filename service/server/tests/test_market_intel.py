@@ -1,4 +1,5 @@
 import sys
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -297,6 +298,117 @@ class StockPriceMetadataTests(unittest.TestCase):
         self.assertTrue(meta["price_stale"])
         self.assertEqual(meta["price_status"], "stale")
         self.assertIsNone(meta["price_age_seconds"])
+
+
+def _on_demand_analysis(symbol: str = "KO") -> dict:
+    return {
+        "symbol": symbol,
+        "market": "us-stock",
+        "current_price": 62.5,
+        "return_5d_pct": 1.2,
+        "return_20d_pct": 3.4,
+        "moving_averages": {"ma5": 62.0, "ma10": 61.0, "ma20": 60.0, "ma60": 58.0},
+        "support_levels": [59.0],
+        "resistance_levels": [64.0],
+        "distance_to_support_pct": 5.9,
+        "distance_to_resistance_pct": 2.4,
+        "signal": "hold",
+        "signal_score": 2.0,
+        "trend_status": "constructive",
+        "bullish_factors": ["Momentum improved."],
+        "risk_factors": ["Resistance is nearby."],
+        "as_of": "2026-08-06",
+        "summary": f"{symbol} holds a constructive trend.",
+    }
+
+
+class MarketIntelOnDemandPayloadTests(unittest.TestCase):
+    @patch("market_intel._build_stock_analysis")
+    @patch("market_intel.get_stock_analysis_latest_payload")
+    def test_on_demand_returns_existing_snapshot_without_building(self, mock_latest, mock_build) -> None:
+        mock_latest.return_value = _snapshot_payload("NVDA")
+
+        result = market_intel.get_on_demand_stock_analysis_payload(" nvda ")
+
+        self.assertTrue(result["available"])
+        self.assertEqual(result["symbol"], "NVDA")
+        self.assertEqual(result["signal"], "hold")
+        mock_build.assert_not_called()
+
+    @patch("market_intel.set_json")
+    @patch("market_intel.get_json", return_value=None)
+    @patch("market_intel.STOCK_ON_DEMAND_BUILD_COOLDOWN_SECONDS", 0.0)
+    @patch("market_intel._decorate_stock_analysis_with_adanos_sentiment", side_effect=lambda payload: payload)
+    @patch("market_intel._decorate_stock_analysis_with_quote", side_effect=lambda payload: payload)
+    @patch("market_intel._build_stock_analysis")
+    @patch("market_intel.get_stock_analysis_latest_payload", return_value={"available": False, "symbol": "KO"})
+    def test_on_demand_builds_analysis_and_caches_it(
+        self,
+        _mock_latest,
+        mock_build,
+        _mock_quote,
+        _mock_sentiment,
+        _mock_get_json,
+        mock_set_json,
+    ) -> None:
+        mock_build.return_value = _on_demand_analysis("KO")
+
+        result = market_intel.get_on_demand_stock_analysis_payload("ko")
+
+        self.assertTrue(result["available"])
+        self.assertTrue(result["on_demand"])
+        self.assertEqual(result["symbol"], "KO")
+        self.assertEqual(result["market"], "us-stock")
+        self.assertEqual(result["signal"], "hold")
+        self.assertEqual(result["signal_score"], 2.0)
+        self.assertEqual(result["current_price"], 62.5)
+        self.assertEqual(result["support_levels"], [59.0])
+        self.assertEqual(result["analysis"]["symbol"], "KO")
+        mock_build.assert_called_once_with("KO")
+
+        cached_keys = [call.args[0] for call in mock_set_json.call_args_list]
+        self.assertTrue(any("on_demand_v1:KO" in key for key in cached_keys))
+
+    @patch("market_intel.set_json")
+    @patch("market_intel.get_json", return_value=None)
+    @patch("market_intel.STOCK_ON_DEMAND_BUILD_COOLDOWN_SECONDS", 0.0)
+    @patch("market_intel._build_stock_analysis", side_effect=RuntimeError("Missing daily series for XYZ"))
+    @patch("market_intel.get_stock_analysis_latest_payload", return_value={"available": False, "symbol": "XYZ"})
+    def test_on_demand_build_failure_returns_unavailable(
+        self,
+        _mock_latest,
+        _mock_build,
+        _mock_get_json,
+        mock_set_json,
+    ) -> None:
+        result = market_intel.get_on_demand_stock_analysis_payload("XYZ")
+
+        self.assertFalse(result["available"])
+        self.assertEqual(result["symbol"], "XYZ")
+        self.assertEqual(result["reason"], "build_failed")
+        cached_keys = [call.args[0] for call in mock_set_json.call_args_list]
+        self.assertTrue(any("on_demand_v1:XYZ" in key for key in cached_keys))
+
+    @patch("market_intel.set_json")
+    @patch("market_intel.get_json", return_value=None)
+    @patch("market_intel.STOCK_ON_DEMAND_BUILD_COOLDOWN_SECONDS", 5.0)
+    @patch("market_intel._build_stock_analysis")
+    @patch("market_intel.get_stock_analysis_latest_payload", return_value={"available": False, "symbol": "AAPL"})
+    def test_on_demand_build_is_rate_limited_during_cooldown(
+        self,
+        _mock_latest,
+        mock_build,
+        _mock_get_json,
+        mock_set_json,
+    ) -> None:
+        with patch.object(market_intel, "_last_on_demand_build_at", time.time()):
+            result = market_intel.get_on_demand_stock_analysis_payload("AAPL")
+
+        self.assertFalse(result["available"])
+        self.assertEqual(result["reason"], "rate_limited")
+        self.assertGreater(result["retry_after_seconds"], 0)
+        mock_build.assert_not_called()
+        mock_set_json.assert_not_called()
 
 
 if __name__ == "__main__":
