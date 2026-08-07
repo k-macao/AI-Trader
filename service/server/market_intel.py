@@ -53,6 +53,9 @@ STOCK_ANALYSIS_LATEST_CACHE_TTL_SECONDS = max(30, int(os.getenv("MARKET_INTEL_ST
 STOCK_ANALYSIS_FEATURED_CACHE_TTL_SECONDS = max(30, int(os.getenv("MARKET_INTEL_STOCK_FEATURED_CACHE_TTL", "300")))
 STOCK_QUOTE_CACHE_TTL_SECONDS = max(30, int(os.getenv("MARKET_INTEL_STOCK_QUOTE_CACHE_TTL", "300")))
 STOCK_QUOTE_FAILURE_CACHE_TTL_SECONDS = max(30, int(os.getenv("MARKET_INTEL_STOCK_QUOTE_FAILURE_CACHE_TTL", "60")))
+STOCK_ANALYSIS_ON_DEMAND_CACHE_TTL_SECONDS = max(30, int(os.getenv("MARKET_INTEL_STOCK_ON_DEMAND_CACHE_TTL", "1800")))
+STOCK_ANALYSIS_ON_DEMAND_FAILURE_CACHE_TTL_SECONDS = max(15, int(os.getenv("MARKET_INTEL_STOCK_ON_DEMAND_FAILURE_CACHE_TTL", "60")))
+STOCK_ON_DEMAND_BUILD_COOLDOWN_SECONDS = max(0.0, float(os.getenv("MARKET_INTEL_STOCK_ON_DEMAND_BUILD_COOLDOWN", "5")))
 ADANOS_SENTIMENT_CACHE_TTL_SECONDS = max(30, int(os.getenv("ADANOS_SENTIMENT_CACHE_TTL_SECONDS", "300")))
 ADANOS_SENTIMENT_TIMEOUT_SECONDS = max(1, int(os.getenv("ADANOS_SENTIMENT_TIMEOUT_SECONDS", "4")))
 STOCK_QUOTE_STALE_AFTER_SECONDS = max(
@@ -136,6 +139,8 @@ US_MARKET_CLOSE_TIME = datetime_time(16, 0)
 US_EASTERN_TZ = ZoneInfo("America/New_York") if ZoneInfo is not None else timezone(timedelta(hours=-5))
 _stock_quote_cache_lock = threading.Lock()
 _stock_quote_cache_local: dict[str, tuple[float, Optional[dict[str, Any]]]] = {}
+_on_demand_build_lock = threading.Lock()
+_last_on_demand_build_at = 0.0
 
 
 def _utc_now() -> datetime:
@@ -1708,6 +1713,72 @@ def get_stock_analysis_latest_payload(symbol: str) -> dict[str, Any]:
         _decorate_stock_analysis_with_quote(_get_stock_analysis_snapshot_payload(symbol))
     )
     set_json(cache_key, payload, ttl_seconds=STOCK_ANALYSIS_LATEST_CACHE_TTL_SECONDS)
+    return payload
+
+
+def get_on_demand_stock_analysis_payload(symbol: str) -> dict[str, Any]:
+    """Return the freshest analysis for any US stock symbol.
+
+    The background refresh only covers hot symbols, so arbitrary lookups from
+    the stock lookup page fall back to building an analysis on demand. Builds
+    are cached per symbol and globally throttled to protect the upstream quote
+    provider from bursts of unique-symbol requests.
+    """
+    global _last_on_demand_build_at
+
+    symbol = symbol.strip().upper()
+    latest = get_stock_analysis_latest_payload(symbol)
+    if latest.get("available"):
+        return latest
+
+    cache_key = _cache_key("stocks", "on_demand_v1", symbol)
+    cached = get_json(cache_key)
+    if isinstance(cached, dict):
+        return cached
+
+    now = time.time()
+    with _on_demand_build_lock:
+        elapsed = now - _last_on_demand_build_at
+        if elapsed < STOCK_ON_DEMAND_BUILD_COOLDOWN_SECONDS:
+            return {
+                "available": False,
+                "symbol": symbol,
+                "reason": "rate_limited",
+                "retry_after_seconds": round(STOCK_ON_DEMAND_BUILD_COOLDOWN_SECONDS - elapsed, 1),
+            }
+        _last_on_demand_build_at = now
+
+    try:
+        analysis = _build_stock_analysis(symbol)
+    except Exception:
+        payload = {"available": False, "symbol": symbol, "reason": "build_failed"}
+        set_json(cache_key, payload, ttl_seconds=STOCK_ANALYSIS_ON_DEMAND_FAILURE_CACHE_TTL_SECONDS)
+        return payload
+
+    created_at = _utc_now_iso_z()
+    payload = {
+        "available": True,
+        "on_demand": True,
+        "symbol": symbol,
+        "market": "us-stock",
+        "analysis_id": f"{symbol}:{created_at}",
+        "current_price": analysis["current_price"],
+        "currency": "USD",
+        "signal": analysis["signal"],
+        "signal_score": analysis["signal_score"],
+        "trend_status": analysis["trend_status"],
+        "support_levels": analysis["support_levels"],
+        "resistance_levels": analysis["resistance_levels"],
+        "bullish_factors": analysis["bullish_factors"],
+        "risk_factors": analysis["risk_factors"],
+        "summary": analysis["summary"],
+        "analysis": analysis,
+        "created_at": created_at,
+    }
+    payload = _decorate_stock_analysis_with_adanos_sentiment(
+        _decorate_stock_analysis_with_quote(payload)
+    )
+    set_json(cache_key, payload, ttl_seconds=STOCK_ANALYSIS_ON_DEMAND_CACHE_TTL_SECONDS)
     return payload
 
 

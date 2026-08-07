@@ -1,13 +1,15 @@
 from typing import Optional
 
-from fastapi import FastAPI, Header
+from fastapi import FastAPI, Header, HTTPException
 
 from market_intel import (
+    US_STOCK_SYMBOL_RE,
     get_etf_flows_payload,
     get_featured_stock_analysis_payload,
     get_macro_signals_payload,
     get_market_intel_overview,
     get_market_news_payload,
+    get_on_demand_stock_analysis_payload,
     get_stock_analysis_history_payload,
     get_stock_analysis_latest_payload,
 )
@@ -106,3 +108,17 @@ def register_market_routes(app: FastAPI, ctx: RouteContext) -> None:
             lambda: get_stock_analysis_history_payload(normalized_symbol, limit=safe_limit),
         )
         return _attach_agent_notice(payload, authorization, surface='market_intel_stock_history')
+
+    @app.get('/api/market-intel/stocks/{symbol}/analyze')
+    async def market_intel_stock_analyze(symbol: str, authorization: str = Header(None)):
+        normalized_symbol = (symbol or '').strip().upper()
+        if not US_STOCK_SYMBOL_RE.match(normalized_symbol):
+            raise HTTPException(status_code=400, detail='Invalid stock symbol')
+        payload = get_on_demand_stock_analysis_payload(normalized_symbol)
+        if not payload.get('available') and payload.get('reason') == 'rate_limited':
+            raise HTTPException(
+                status_code=429,
+                detail='Stock analysis builds are rate limited. Please retry shortly.',
+                headers={'Retry-After': str(int(max(1, payload.get('retry_after_seconds') or 1)))},
+            )
+        return _attach_agent_notice(payload, authorization, surface='market_intel_stock_analyze')
